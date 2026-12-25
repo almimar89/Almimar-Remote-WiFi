@@ -13,6 +13,8 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
@@ -22,10 +24,14 @@ import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+import kotlin.math.min
 
 class CaptionService : Service(), RecognitionListener {
     private var recognizer: SpeechRecognizer? = null
     private var overlay: TextView? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
+    private var windowManager: WindowManager? = null
     private var restarting = false
     private var detectedLanguage: String? = null
     private val translators = ConcurrentHashMap<String, Translator>()
@@ -54,23 +60,73 @@ class CaptionService : Service(), RecognitionListener {
             .setOngoing(true).build()
 
     private fun showOverlay() {
-        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        val screenWidth = resources.displayMetrics.widthPixels
+        val initialWidth = (screenWidth * 0.88f).toInt()
         val text = TextView(this).apply {
             text = "بانتظار الكلام…"
             textSize = 19f
             setTextColor(0xFFFFFFFF.toInt())
-            setBackgroundColor(0xDD101820.toInt())
+            setBackgroundColor(0xE6101820.toInt())
             setPadding(24, 18, 24, 18)
             textDirection = TextView.TEXT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
+            elevation = 12f
         }
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                    else WindowManager.LayoutParams.TYPE_PHONE
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            initialWidth, WindowManager.LayoutParams.WRAP_CONTENT,
             type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP; y = 90 }
-        wm.addView(text, params)
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (screenWidth - initialWidth) / 2
+            y = (resources.displayMetrics.density * 90).toInt()
+        }
+        overlayParams = params
+
+        var lastX = 0f
+        var lastY = 0f
+        val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val p = overlayParams ?: return false
+                val view = overlay ?: return false
+                val minWidth = (resources.displayMetrics.density * 180).toInt()
+                val maxWidth = (resources.displayMetrics.widthPixels * 0.98f).toInt()
+                p.width = (p.width * detector.scaleFactor).toInt().coerceIn(minWidth, maxWidth)
+                view.textSize = (view.textSize / resources.displayMetrics.scaledDensity * detector.scaleFactor).coerceIn(13f, 34f)
+                windowManager?.updateViewLayout(view, p)
+                return true
+            }
+        })
+        text.setOnTouchListener { view, event ->
+            scaleDetector.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastX = event.rawX
+                    lastY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!scaleDetector.isInProgress && event.pointerCount == 1) {
+                        val p = overlayParams
+                        if (p != null) {
+                            p.x += (event.rawX - lastX).toInt()
+                            p.y += (event.rawY - lastY).toInt()
+                            windowManager?.updateViewLayout(view, p)
+                        }
+                        lastX = event.rawX
+                        lastY = event.rawY
+                    }
+                    true
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> true
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> true
+                else -> true
+            }
+        }
+        windowManager?.addView(text, params)
         overlay = text
     }
 
@@ -86,8 +142,6 @@ class CaptionService : Service(), RecognitionListener {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                // Android 14+ can detect and switch spoken languages when the recognition
-                // provider supports it and the corresponding language models are available.
                 if (Build.VERSION.SDK_INT >= 34) {
                     putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_BALANCED)
                 }
@@ -171,8 +225,10 @@ class CaptionService : Service(), RecognitionListener {
     override fun onDestroy() {
         recognizer?.destroy()
         recognizer = null
-        overlay?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
+        overlay?.let { windowManager?.removeView(it) }
         overlay = null
+        overlayParams = null
+        windowManager = null
         translators.values.forEach { it.close() }
         translators.clear()
         languageIdentifier.close()
