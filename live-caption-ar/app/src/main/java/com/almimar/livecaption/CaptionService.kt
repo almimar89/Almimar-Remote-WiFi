@@ -6,6 +6,12 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -24,10 +30,22 @@ import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 
 class CaptionService : Service(), RecognitionListener {
+    companion object {
+        const val EXTRA_PROJECTION_RESULT = "projection_result"
+        const val EXTRA_PROJECTION_DATA = "projection_data"
+        private const val CAPTURE_SAMPLE_RATE = 16000
+    }
+    private var mediaProjection: MediaProjection? = null
+    private var audioRecord: AudioRecord? = null
+    private var captureThread: Thread? = null
+    private val captureRunning = AtomicBoolean(false)
+    @Volatile private var capturedBytes = 0L
+
     private var recognizer: SpeechRecognizer? = null
     private var overlay: TextView? = null
     private var overlayParams: WindowManager.LayoutParams? = null
@@ -40,9 +58,30 @@ class CaptionService : Service(), RecognitionListener {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        startForeground(7, notification())
         showOverlay()
-        startRecognition()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val resultCode = intent?.getIntExtra(EXTRA_PROJECTION_RESULT, 0) ?: 0
+        val resultData = if (Build.VERSION.SDK_INT >= 33)
+            intent?.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+        else @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_PROJECTION_DATA) as? Intent
+        if (resultCode == 0 || resultData == null) {
+            overlay?.text = "بيانات موافقة التقاط الصوت غير متوفرة"
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(7, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            else startForeground(7, notification())
+            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection = manager.getMediaProjection(resultCode, resultData)
+            startInternalAudioCapture()
+        } catch (e: Exception) {
+            overlay?.text = "تعذر بدء التقاط صوت التطبيقات: " + (e.message ?: "خطأ غير معروف")
+            stopSelf()
+        }
+        return START_NOT_STICKY
     }
 
     private fun createChannel() {
@@ -56,7 +95,7 @@ class CaptionService : Service(), RecognitionListener {
         NotificationCompat.Builder(this, "caption_live")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("المعمار: الترجمة تعمل")
-            .setContentText("اكتشاف اللغة والترجمة إلى العربية عبر الميكروفون")
+            .setContentText("التقاط صوت التطبيقات بعد موافقة المستخدم")
             .setOngoing(true).build()
 
     private fun showOverlay() {
@@ -128,6 +167,77 @@ class CaptionService : Service(), RecognitionListener {
         }
         windowManager?.addView(text, params)
         overlay = text
+    }
+
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun startInternalAudioCapture() {
+        val projection = mediaProjection ?: return
+        if (Build.VERSION.SDK_INT < 29) {
+            overlay?.text = "التقاط الصوت الداخلي يتطلب Android 10 أو أحدث"
+            stopSelf()
+            return
+        }
+        val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+            .addMatchingUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(android.media.AudioAttributes.USAGE_GAME)
+            .build()
+        val format = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(CAPTURE_SAMPLE_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
+        val minBuffer = AudioRecord.getMinBufferSize(CAPTURE_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuffer <= 0) {
+            overlay?.text = "تعذر إعداد مخزن الصوت الداخلي"
+            stopSelf()
+            return
+        }
+        val bufferSize = max(minBuffer * 2, CAPTURE_SAMPLE_RATE)
+        val recorder = AudioRecord.Builder()
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(bufferSize)
+            .setAudioPlaybackCaptureConfig(config)
+            .build()
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            overlay?.text = "فشل تهيئة التقاط الصوت الداخلي"
+            stopSelf()
+            return
+        }
+        audioRecord = recorder
+        projection.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopInternalAudioCapture()
+                stopSelf()
+            }
+        }, android.os.Handler(mainLooper))
+        captureRunning.set(true)
+        recorder.startRecording()
+        overlay?.text = "تم تفعيل التقاط صوت التطبيقات… بانتظار تدفق الصوت"
+        captureThread = Thread {
+            val pcm = ShortArray(bufferSize / 2)
+            while (captureRunning.get()) {
+                val count = try { recorder.read(pcm, 0, pcm.size) } catch (_: Exception) { -1 }
+                if (count > 0) {
+                    capturedBytes += count * 2L
+                    overlay?.post {
+                        overlay?.text = "الصوت الداخلي يصل إلى التطبيق ✓\nحجم الصوت الملتقط: " + (capturedBytes / 1024) + " KB\nمحرك التعرف المحلي قيد الدمج"
+                    }
+                } else if (count < 0) {
+                    overlay?.post { overlay?.text = "توقف تدفق الصوت الداخلي (رمز " + count + ")" }
+                    break
+                }
+            }
+        }.apply { name = "AlMimarInternalAudioCapture"; start() }
+    }
+
+    private fun stopInternalAudioCapture() {
+        captureRunning.set(false)
+        try { audioRecord?.stop() } catch (_: Exception) {}
+        try { audioRecord?.release() } catch (_: Exception) {}
+        audioRecord = null
+        mediaProjection = null
     }
 
     private fun startRecognition() {
@@ -223,6 +333,7 @@ class CaptionService : Service(), RecognitionListener {
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onDestroy() {
+        stopInternalAudioCapture()
         recognizer?.destroy()
         recognizer = null
         overlay?.let { windowManager?.removeView(it) }
