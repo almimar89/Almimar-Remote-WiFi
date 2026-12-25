@@ -26,3 +26,5 @@ jobs:
           name: AlMimar-LiveCaption-AR-debug
           path: live-caption-ar/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+# Trigger a fresh build for the multilingual 0.2.0 version.
