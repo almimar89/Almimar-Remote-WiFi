@@ -29,7 +29,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(0xFFFFFFFF.toInt())
         }
         val info = TextView(this).apply {
-            text = "تحويل الكلام الإنجليزي إلى نص عربي في نافذة عائمة. النسخة الحالية تستخدم الميكروفون."
+            text = "اكتشاف لغة الكلام تلقائياً وترجمتها إلى العربية في نافذة عائمة. يعتمد الدعم على محرك التعرّف ونماذج اللغات المتاحة."
             textSize = 16f
             setTextColor(0xFFD7E0E5.toInt())
             setPadding(0, 24, 0, 24)
