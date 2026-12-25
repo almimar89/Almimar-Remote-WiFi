@@ -16,27 +16,26 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
-import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class CaptionService : Service(), RecognitionListener {
     private var recognizer: SpeechRecognizer? = null
     private var overlay: TextView? = null
     private var restarting = false
-    private val translator by lazy {
-        Translation.getClient(TranslatorOptions.Builder()
-            .setSourceLanguage(TranslateLanguage.ENGLISH)
-            .setTargetLanguage(TranslateLanguage.ARABIC).build())
-    }
+    private var detectedLanguage: String? = null
+    private val translators = ConcurrentHashMap<String, Translator>()
+    private val languageIdentifier by lazy { LanguageIdentification.getClient() }
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
         startForeground(7, notification())
         showOverlay()
-        translator.downloadModelIfNeeded()
         startRecognition()
     }
 
@@ -51,7 +50,7 @@ class CaptionService : Service(), RecognitionListener {
         NotificationCompat.Builder(this, "caption_live")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("المعمار: الترجمة تعمل")
-            .setContentText("يتم الاستماع عبر الميكروفون")
+            .setContentText("اكتشاف اللغة والترجمة إلى العربية عبر الميكروفون")
             .setOngoing(true).build()
 
     private fun showOverlay() {
@@ -85,29 +84,82 @@ class CaptionService : Service(), RecognitionListener {
             it.setRecognitionListener(this)
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.US.toLanguageTag())
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                // Android 14+ can detect and switch spoken languages when the recognition
+                // provider supports it and the corresponding language models are available.
+                if (Build.VERSION.SDK_INT >= 34) {
+                    putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_BALANCED)
+                }
             }
             it.startListening(intent)
         }
     }
 
-    override fun onPartialResults(results: Bundle?) = handle(results)
-    override fun onResults(results: Bundle?) { handle(results); restart() }
-    private fun handle(bundle: Bundle?) {
-        val phrase = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
-        translator.translate(phrase).addOnSuccessListener { translated ->
-            overlay?.post { overlay?.text = translated }
-        }.addOnFailureListener {
-            overlay?.post { overlay?.text = "تعذرت الترجمة: $phrase" }
+    override fun onLanguageDetection(results: Bundle) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            detectedLanguage = results.getString(SpeechRecognizer.DETECTED_LANGUAGE)
         }
     }
+
+    override fun onPartialResults(results: Bundle?) = handle(results)
+    override fun onResults(results: Bundle?) { handle(results); restart() }
+
+    private fun handle(bundle: Bundle?) {
+        val phrase = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+        val knownTag = detectedLanguage
+        if (!knownTag.isNullOrBlank()) {
+            translateText(phrase, knownTag)
+        } else {
+            languageIdentifier.identifyLanguage(phrase)
+                .addOnSuccessListener { languageCode ->
+                    if (languageCode == "und") {
+                        overlay?.post { overlay?.text = "تعذّر تحديد لغة الكلام بدقة" }
+                    } else {
+                        translateText(phrase, languageCode)
+                    }
+                }
+                .addOnFailureListener {
+                    overlay?.post { overlay?.text = "تعذّر تحديد اللغة: $phrase" }
+                }
+        }
+    }
+
+    private fun translateText(phrase: String, languageTag: String) {
+        val normalizedTag = languageTag.substringBefore("-")
+        val sourceLanguage = TranslateLanguage.fromLanguageTag(normalizedTag)
+        if (sourceLanguage == null) {
+            overlay?.post { overlay?.text = "هذه اللغة غير مدعومة في الترجمة حالياً: $phrase" }
+            return
+        }
+        if (sourceLanguage == TranslateLanguage.ARABIC) {
+            overlay?.post { overlay?.text = phrase }
+            return
+        }
+        val translator = translators.getOrPut(sourceLanguage) {
+            Translation.getClient(
+                TranslatorOptions.Builder()
+                    .setSourceLanguage(sourceLanguage)
+                    .setTargetLanguage(TranslateLanguage.ARABIC)
+                    .build()
+            )
+        }
+        translator.downloadModelIfNeeded()
+            .onSuccessTask { translator.translate(phrase) }
+            .addOnSuccessListener { translated ->
+                overlay?.post { overlay?.text = translated }
+            }
+            .addOnFailureListener {
+                overlay?.post { overlay?.text = "تعذرت ترجمة النص ($normalizedTag): $phrase" }
+            }
+    }
+
     private fun restart() {
         if (restarting) return
         restarting = true
         overlay?.postDelayed({ restarting = false; if (recognizer != null) startRecognition() }, 350)
     }
+
     override fun onError(error: Int) { restart() }
     override fun onReadyForSpeech(params: Bundle?) {}
     override fun onBeginningOfSpeech() {}
@@ -117,11 +169,15 @@ class CaptionService : Service(), RecognitionListener {
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onDestroy() {
-        recognizer?.destroy(); recognizer = null
+        recognizer?.destroy()
+        recognizer = null
         overlay?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
         overlay = null
-        translator.close()
+        translators.values.forEach { it.close() }
+        translators.clear()
+        languageIdentifier.close()
         super.onDestroy()
     }
+
     override fun onBind(intent: Intent?): IBinder? = null
 }
